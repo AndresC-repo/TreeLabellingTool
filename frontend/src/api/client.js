@@ -185,3 +185,4 @@ export const getNaipPatch = (sessionId, patchId, { year = null } = {}) =>
 
 // Quadratic fit file coordinates -> lon/lat for the 🌐 hover probe (see backend/routers/geo.py)
 export const getLonLatFit = (sessionId, patchId) => api.get(`/geo/${sessionId}/${patchId}/lonlat-fit`)
+export const getFileLonLatFit = (sessionId) => api.get(`/geo/${sessionId}/lonlat-fit`)   // whole file (2D view)

@@ -6,6 +6,7 @@
     @mouseup="onMouseUp"
     @mouseleave="onMouseLeave"
     @contextmenu.prevent
+    :class="{ 'latlon-mode': latlonMode }"
   >
     <canvas ref="canvasRef" class="view-canvas"></canvas>
     <div v-if="loading && !loadError" class="overlay-msg">Loading…</div>
@@ -34,6 +35,16 @@
       <span>{{ zRange[1].toFixed(1) }}</span>
     </div>
     <div v-if="extractError" class="extract-error" @click="extractError = null">{{ extractError }}</div>
+    <!-- Lat/lon probe (🌐): hover shows WGS84, click or C copies -->
+    <div v-if="latlonMode && latlonTip" class="latlon-tip" :style="{ left: latlonTip.x + 'px', top: latlonTip.y + 'px' }">
+      <template v-if="latlonTip.text"><b>{{ latlonTip.text }}</b>
+        <span class="sub">{{ latlonTip.copied ? 'copied ✓' : 'click or C = copy' }}</span></template>
+      <template v-else>{{ latlonTip.msg }}</template>
+    </div>
+    <button class="latlon-btn" :class="{ active: latlonMode }" @click.stop="latlonMode = !latlonMode" @mousedown.stop
+            title="Lat/lon of the point under the mouse; click (or C) copies it. Selection tools pause while this is on.  [P]">
+      🌐 Lat/lon <kbd>P</kbd>
+    </button>
     <div class="point-size-ctrl">
       <button @click="changePointSize(-1)" :disabled="pointSize <= 1">−</button>
       <span>{{ pointSize }}px</span>
@@ -89,7 +100,7 @@ import { useNaipStore } from '../../stores/naip.js'
 import { useSelectionRect } from '../../composables/useSelectionRect.js'
 import { useSelectionFreehand } from '../../composables/useSelectionFreehand.js'
 import { useFixedRect } from '../../composables/useFixedRect.js'
-import { get2DImage, extractPatch } from '../../api/client.js'
+import { get2DImage, extractPatch, getFileLonLatFit } from '../../api/client.js'
 
 const route = useRoute()
 const sessionId = route.params.id
@@ -460,6 +471,49 @@ const rectTool     = shallowRef(null)
 const freehandTool = shallowRef(null)
 const fixedTool    = shallowRef(null)
 
+// ── Lat/lon probe (🌐) ───────────────────────────────────────────────────────
+// The backend fits lon/lat = f(x, y) over the whole file once (routers/geo.py); evaluated per hover.
+const latlonMode = ref(false)
+const latlonTip = ref(null)
+let lonlatFit = null
+let lastLatLon = null
+async function loadLonLatFit() {
+  if (lonlatFit) return
+  try { lonlatFit = (await getFileLonLatFit(sessionId)).data }
+  catch { lonlatFit = { available: false, reason: 'Lat/lon not available (backend error).' } }
+}
+function probeLatLon(e) {
+  const cRect = containerRef.value.getBoundingClientRect()
+  const at = { x: e.clientX - cRect.left + 16, y: e.clientY - cRect.top + 16 }
+  if (!lonlatFit) { latlonTip.value = { ...at, msg: 'Loading…' }; loadLonLatFit(); return }
+  if (!lonlatFit.available) { latlonTip.value = { ...at, msg: lonlatFit.reason || 'No coordinate system in the file.' }; return }
+  const w = toWorld(e.clientX, e.clientY)
+  if (w.x < bounds.xmin || w.x > bounds.xmax || w.y < bounds.ymin || w.y > bounds.ymax) {
+    latlonTip.value = null; lastLatLon = null; return
+  }
+  const f = lonlatFit
+  const u = (w.x - f.cx) / f.scale, v = (w.y - f.cy) / f.scale
+  const t = [1, u, v, u * u, u * v, v * v]
+  const dot = c => c.reduce((s, ci, k) => s + ci * t[k], 0)
+  lastLatLon = [dot(f.lat), dot(f.lon)]
+  latlonTip.value = { ...at, text: `${lastLatLon[0].toFixed(6)}, ${lastLatLon[1].toFixed(6)}`, copied: false }
+}
+async function copyLatLon() {
+  if (!latlonMode.value || !lastLatLon) return
+  const txt = `${lastLatLon[0].toFixed(6)}, ${lastLatLon[1].toFixed(6)}`
+  try { await navigator.clipboard.writeText(txt) } catch { /* not allowed (http) */ }
+  if (latlonTip.value) latlonTip.value = { ...latlonTip.value, copied: true }
+}
+watch(latlonMode, on => { if (on) loadLonLatFit(); else latlonTip.value = null })
+function onLatLonKey(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select, [contenteditable]')) return
+  const k = e.key.toLowerCase()
+  if (k === 'p') { latlonMode.value = !latlonMode.value; e.preventDefault() }
+  else if (k === 'c' && latlonMode.value) { copyLatLon(); e.preventDefault() }
+}
+onMounted(() => window.addEventListener('keydown', onLatLonKey))
+onBeforeUnmount(() => window.removeEventListener('keydown', onLatLonKey))
+
 // ── Pan (middle mouse / Alt+left) ───────────────────────────────────────────
 
 let isPanning = false, lastX = 0, lastY = 0
@@ -502,15 +556,18 @@ function onWheel(e) {
 // ── SVG event routing ────────────────────────────────────────────────────────
 
 function onSvgMouseDown(e) {
+  if (latlonMode.value) return
   if (e.button === 1 || (e.button === 0 && (e.altKey || e.ctrlKey))) return
   if (store.activeTool === 'rectangle') rectTool.value?.onMouseDown(e)
   else if (store.activeTool === 'fixed') fixedTool.value?.onMouseDown(e)
 }
 function onSvgMouseMove(e) {
+  if (latlonMode.value) { probeLatLon(e); return }
   if (store.activeTool === 'rectangle') rectTool.value?.onMouseMove(e)
   else if (store.activeTool === 'fixed') fixedTool.value?.onMouseMove(e)
 }
 async function onSvgMouseUp(e) {
+  if (latlonMode.value) return
   if (e.button === 1 || e.button === 2 || (e.button === 0 && (e.altKey || e.ctrlKey))) return
   if (store.activeTool === 'rectangle') {
     const b = rectTool.value?.onMouseUp(e)
@@ -521,6 +578,7 @@ async function onSvgMouseUp(e) {
   }
 }
 function onSvgClick(e) {
+  if (latlonMode.value) { copyLatLon(); return }
   if (store.activeTool === 'freehand') freehandTool.value?.onClick(e)
 }
 async function onSvgContextMenu(e) {
@@ -578,6 +636,21 @@ async function doExtract(selectionType, bounds2d, polygon2d) {
   padding: 3px 10px; border-radius: 8px; font-size: 12px; pointer-events: none;
 }
 .dim { opacity: 0.7; margin-left: 4px; }
+.latlon-btn {
+  position: absolute; bottom: 12px; right: 118px; z-index: 10; pointer-events: all;
+  background: rgba(0,0,0,0.6); color: #cde; border: 1px solid transparent; border-radius: 8px;
+  padding: 4px 9px; font-size: 12px; cursor: pointer;
+}
+.latlon-btn:hover { color: #fff; }
+.latlon-btn.active { background: #2d4580; border-color: #5a8adf; color: #fff; }
+.latlon-btn kbd { font-size: 10px; padding: 0 4px; border: 1px solid #556; border-radius: 3px; margin-left: 3px; color: #9ab; }
+.latlon-mode .svg-overlay { cursor: crosshair; }
+.latlon-tip {
+  position: absolute; z-index: 20; pointer-events: none; white-space: nowrap;
+  background: rgba(10, 14, 30, 0.92); color: #eef; border: 1px solid #4a64a0; border-radius: 6px;
+  padding: 4px 8px; font: 12px ui-monospace, monospace;
+}
+.latlon-tip .sub { display: block; font: 10.5px system-ui, sans-serif; color: #8fa3c8; }
 .point-size-ctrl {
   position: absolute; bottom: 12px; right: 12px; z-index: 10;
   display: flex; align-items: center; gap: 6px;

@@ -47,6 +47,7 @@ export const HELP = {
           ['Mouse wheel', 'Zoom (detail sharpens after a moment)'],
           ['Right / middle drag', 'Pan'],
           ['Alt or Ctrl + drag', 'Pan (touchpads)'],
+          ['P', 'Lat/lon of the point under the mouse (click or C copies it)'],
         ],
       },
       {

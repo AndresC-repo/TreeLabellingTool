@@ -20,29 +20,11 @@ def _terms(u, v):
     return np.c_[np.ones_like(u), u, v, u * u, u * v, v * v]
 
 
-@router.get("/{session_id}/{patch_id}/lonlat-fit")
-def lonlat_fit(session_id: str, patch_id: str):
-    """{available, crs, cx, cy, scale, lon: [6], lat: [6], max_error_m}.
-    lon = c . [1, u, v, u², uv, v²] with u = (X - cx) / scale, v = (Y - cy) / scale,
-    X/Y in the file's coordinates (the 3D view adds its local origin back first)."""
+def _fit(crs, las_path) -> dict:
+    """Quadratic fit lon/lat = f(x, y) over the bounding box of `las_path` (see module doc)."""
     from pyproj import CRS, Transformer
-    from routers.patches import get_patch_path
-    from services.location import crs_label, file_crs
-
-    patch_path = get_patch_path(session_id, patch_id)
-    if not patch_path.exists():
-        raise HTTPException(404, "Patch not found")
-    crs = file_crs(patch_path)
-    if crs is None:
-        try:
-            from services.las_reader import get_las_path
-            crs = file_crs(get_las_path(session_id))
-        except Exception:
-            crs = None
-    if crs is None:
-        return {"available": False, "crs": "", "reason": "The file has no coordinate system."}
-
-    with laspy.open(str(patch_path)) as f:
+    from services.location import crs_label
+    with laspy.open(str(las_path)) as f:
         h = f.header
         x0, y0, x1, y1 = float(h.mins[0]), float(h.mins[1]), float(h.maxs[0]), float(h.maxs[1])
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
@@ -70,3 +52,44 @@ def lonlat_fit(session_id: str, patch_id: str):
 
     return {"available": True, "crs": crs_label(crs), "cx": cx, "cy": cy, "scale": scale,
             "lon": c_lon.tolist(), "lat": c_lat.tolist(), "max_error_m": round(err, 5)}
+
+
+@router.get("/{session_id}/lonlat-fit")
+def lonlat_fit_file(session_id: str):
+    """Same as below for the whole loaded file (the 2D view's 🌐 probe)."""
+    from services.las_reader import get_las_path
+    from services.location import file_crs
+
+    las_path = get_las_path(session_id)
+    if not las_path.exists():
+        raise HTTPException(404, "File not found")
+    crs = file_crs(las_path)
+    if crs is None:
+        return {"available": False, "crs": "", "reason": "The file has no coordinate system."}
+    return _fit(crs, las_path)
+
+
+@router.get("/{session_id}/{patch_id}/lonlat-fit")
+def lonlat_fit(session_id: str, patch_id: str):
+    """{available, crs, cx, cy, scale, lon: [6], lat: [6], max_error_m}.
+    lon = c . [1, u, v, u², uv, v²] with u = (X - cx) / scale, v = (Y - cy) / scale,
+    X/Y in the file's coordinates (the 3D view adds its local origin back first)."""
+    from pyproj import CRS, Transformer
+    from routers.patches import get_patch_path
+    from services.location import crs_label, file_crs
+
+    patch_path = get_patch_path(session_id, patch_id)
+    if not patch_path.exists():
+        raise HTTPException(404, "Patch not found")
+    crs = file_crs(patch_path)
+    if crs is None:
+        try:
+            from services.las_reader import get_las_path
+            crs = file_crs(get_las_path(session_id))
+        except Exception:
+            crs = None
+    if crs is None:
+        return {"available": False, "crs": "", "reason": "The file has no coordinate system."}
+
+    return _fit(crs, patch_path)
+
