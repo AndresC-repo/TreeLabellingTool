@@ -41,6 +41,13 @@
         <span class="sub">{{ latlonTip.copied ? 'copied ✓' : 'click or C = copy' }}</span></template>
       <template v-else>{{ latlonTip.msg }}</template>
     </div>
+    <form class="goto-box" @submit.prevent="goTo" @mousedown.stop @click.stop @wheel.stop
+          title="Paste a position, e.g. 40.72129, -73.99679 (also 40.72° N, 73.99° W). The map centres on it and marks it.">
+      <input v-model="gotoText" placeholder="Go to lat, lon" spellcheck="false" @keydown.esc="clearMarker" />
+      <button type="submit" :disabled="!gotoText.trim() || gotoBusy">{{ gotoBusy ? '…' : 'Go' }}</button>
+      <button v-if="marker" type="button" class="clear" @click="clearMarker" title="Remove the marker">✕</button>
+      <span v-if="gotoMsg" class="goto-msg" :class="{ err: gotoMsg.err }">{{ gotoMsg.text }}</span>
+    </form>
     <button class="latlon-btn" :class="{ active: latlonMode }" @click.stop="latlonMode = !latlonMode" @mousedown.stop
             title="Lat/lon of the point under the mouse; click (or C) copies it. Selection tools pause while this is on.  [P]">
       🌐 Lat/lon <kbd>P</kbd>
@@ -100,7 +107,7 @@ import { useNaipStore } from '../../stores/naip.js'
 import { useSelectionRect } from '../../composables/useSelectionRect.js'
 import { useSelectionFreehand } from '../../composables/useSelectionFreehand.js'
 import { useFixedRect } from '../../composables/useFixedRect.js'
-import { get2DImage, extractPatch, getFileLonLatFit } from '../../api/client.js'
+import { get2DImage, extractPatch, getFileLonLatFit, locateLatLon } from '../../api/client.js'
 
 const route = useRoute()
 const sessionId = route.params.id
@@ -176,6 +183,31 @@ function draw() {
   }
   drawHatches(ctx)
   drawNaip(ctx)
+  drawMarker(ctx)
+}
+
+// ── Go to lat, lon: marker ──
+function drawMarker(ctx) {
+  const m = marker.value
+  if (!m) return
+  const p = worldToCanvas(m.x, m.y)
+  ctx.save()
+  ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.75)'
+  ctx.beginPath(); ctx.arc(p.x, p.y, 14, 0, Math.PI * 2); ctx.stroke()
+  ctx.lineWidth = 2; ctx.strokeStyle = '#ffe14a'
+  ctx.beginPath(); ctx.arc(p.x, p.y, 14, 0, Math.PI * 2); ctx.stroke()
+  ctx.beginPath()
+  for (const [a, b, c, d] of [[-24, 0, -8, 0], [8, 0, 24, 0], [0, -24, 0, -8], [0, 8, 0, 24]]) {
+    ctx.moveTo(p.x + a, p.y + b); ctx.lineTo(p.x + c, p.y + d)
+  }
+  ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.75)'; ctx.stroke()
+  ctx.lineWidth = 2; ctx.strokeStyle = '#ffe14a'; ctx.stroke()
+  ctx.font = '600 12px ui-monospace, monospace'
+  const label = m.label
+  const w = ctx.measureText(label).width
+  ctx.fillStyle = 'rgba(10,14,30,0.9)'; ctx.fillRect(p.x + 18, p.y - 30, w + 10, 18)
+  ctx.fillStyle = '#ffe14a'; ctx.fillText(label, p.x + 23, p.y - 17)
+  ctx.restore()
 }
 
 // ── NAIP layers (optional, NaipHintsPanel scope="tile") ──────────────────────
@@ -471,6 +503,75 @@ const rectTool     = shallowRef(null)
 const freehandTool = shallowRef(null)
 const fixedTool    = shallowRef(null)
 
+// ── Go to lat, lon ───────────────────────────────────────────────────────────
+const gotoText = ref('')
+const gotoBusy = ref(false)
+const gotoMsg = ref(null)        // { text, err }
+const marker = ref(null)         // { x, y, label } in file coordinates
+function parseLatLon(text) {
+  // "40.72129, -73.99679", "40.72129 -73.99679", "40.72° N, 73.99° W", "(40.7, -73.9)"
+  const parts = [...text.matchAll(/(-?\d+(?:[.,]\d+)?)\s*°?\s*([NSEWnsew])?/g)]
+    .map(m => ({ v: parseFloat(m[1].replace(',', '.')), h: (m[2] || '').toUpperCase() }))
+    .filter(p => Number.isFinite(p.v))
+  if (parts.length !== 2) return null
+  let lat = null, lon = null
+  for (const p of parts) {
+    if (p.h === 'N' || p.h === 'S') lat = p.h === 'S' ? -Math.abs(p.v) : Math.abs(p.v)
+    else if (p.h === 'E' || p.h === 'W') lon = p.h === 'W' ? -Math.abs(p.v) : Math.abs(p.v)
+  }
+  if (lat === null && lon === null) {
+    ;[lat, lon] = [parts[0].v, parts[1].v]
+    if (Math.abs(lat) > 90 && Math.abs(lon) <= 90) [lat, lon] = [lon, lat]   // pasted as lon, lat
+  } else if (lat === null) lat = parts.find(p => !'EW'.includes(p.h) || !p.h).v
+  else if (lon === null) lon = parts.find(p => !'NS'.includes(p.h) || !p.h).v
+  if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) return null
+  return { lat, lon }
+}
+function centreOn(x, y) {
+  const canvas = canvasRef.value
+  if (!canvas) return
+  const r = canvas.getBoundingClientRect()
+  // zoom so about 80 m (in file units) fit across, unless already closer
+  const pxPerUnit = IMG_W / Math.max(bounds.xmax - bounds.xmin, 1e-9)
+  const want = r.width / (80 / (fileUnitScale || 1)) / pxPerUnit
+  pan.scale = Math.max(pan.scale, want)
+  const imgX = (x - bounds.xmin) / (bounds.xmax - bounds.xmin) * IMG_W
+  const imgY = (bounds.ymax - y) / (bounds.ymax - bounds.ymin) * IMG_H
+  pan.offsetX = r.width / 2 - imgX * pan.scale
+  pan.offsetY = r.height / 2 - imgY * pan.scale
+  draw()
+  scheduleDetail()
+}
+let fileUnitScale = 1           // metres per file unit (from /locate)
+async function goTo() {
+  const ll = parseLatLon(gotoText.value)
+  if (!ll) { gotoMsg.value = { text: 'Write it as lat, lon — e.g. 40.72129, -73.99679', err: true }; return }
+  gotoBusy.value = true; gotoMsg.value = null
+  try {
+    let r = (await locateLatLon(sessionId, ll.lat, ll.lon)).data
+    if (r.available && !r.inside && Math.abs(ll.lon) <= 90) {
+      // maybe pasted as "lon, lat": use the swapped reading if that one is inside the file
+      const r2 = (await locateLatLon(sessionId, ll.lon, ll.lat)).data
+      if (r2.available && r2.inside) { r = r2; [ll.lat, ll.lon] = [ll.lon, ll.lat] }
+    }
+    if (!r.available) { gotoMsg.value = { text: r.reason || 'This file has no coordinate system.', err: true }; return }
+    fileUnitScale = r.metres_per_unit || 1
+    const label = `${ll.lat.toFixed(6)}, ${ll.lon.toFixed(6)}`
+    if (!r.inside) {
+      marker.value = null; draw()
+      const d = r.distance_m >= 1000 ? (r.distance_m / 1000).toFixed(1) + ' km' : Math.round(r.distance_m) + ' m'
+      gotoMsg.value = { text: `${label} is outside this file (${d} away)`, err: true }
+      return
+    }
+    marker.value = { x: r.x, y: r.y, label }
+    centreOn(r.x, r.y)
+    gotoMsg.value = null
+  } catch (err) {
+    gotoMsg.value = { text: 'Could not locate: ' + (err.response?.data?.detail || err.message), err: true }
+  } finally { gotoBusy.value = false }
+}
+function clearMarker() { marker.value = null; gotoMsg.value = null; draw() }
+
 // ── Lat/lon probe (🌐) ───────────────────────────────────────────────────────
 // The backend fits lon/lat = f(x, y) over the whole file once (routers/geo.py); evaluated per hover.
 const latlonMode = ref(false)
@@ -636,6 +737,24 @@ async function doExtract(selectionType, bounds2d, polygon2d) {
   padding: 3px 10px; border-radius: 8px; font-size: 12px; pointer-events: none;
 }
 .dim { opacity: 0.7; margin-left: 4px; }
+.goto-box {
+  position: absolute; bottom: 12px; right: 232px; z-index: 10; pointer-events: all;
+  display: flex; align-items: center; gap: 4px;
+  background: rgba(0,0,0,0.6); padding: 3px 5px; border-radius: 8px;
+}
+.goto-box input {
+  width: 190px; background: #0e1226; color: #eef; border: 1px solid #2a3456; border-radius: 5px;
+  padding: 3px 7px; font: 12px ui-monospace, monospace;
+}
+.goto-box input:focus { outline: none; border-color: #5a8adf; }
+.goto-box button { background: #2d4580; color: #fff; border: none; border-radius: 5px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
+.goto-box button:disabled { opacity: 0.45; cursor: default; }
+.goto-box button.clear { background: none; color: #9ab; padding: 3px 5px; }
+.goto-msg {
+  position: absolute; bottom: calc(100% + 6px); right: 0; white-space: nowrap;
+  background: rgba(10,14,30,0.92); color: #cde; border: 1px solid #4a64a0; border-radius: 6px; padding: 3px 8px; font-size: 11.5px;
+}
+.goto-msg.err { color: #fbb; border-color: #8a4a4a; }
 .latlon-btn {
   position: absolute; bottom: 12px; right: 118px; z-index: 10; pointer-events: all;
   background: rgba(0,0,0,0.6); color: #cde; border: 1px solid transparent; border-radius: 8px;

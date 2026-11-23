@@ -9,6 +9,10 @@ percentile or below the 0.5th percentile of the tile's heights (noise classes ex
 "Isolated" = fewer than 5 other such points within 5 m. Tall trees and building roofs
 above the normal range are dense clusters, so they are kept; single spikes (birds,
 sensor noise, multipath) are not.
+
+The city pipeline applies the same rule before its models (urban-tree-detection
+src/city/process.py, noise_outliers), so city tiles are cleaned like these training patches.
+Keep the values in both places in step.
 """
 from __future__ import annotations
 import numpy as np

@@ -69,6 +69,39 @@ def lonlat_fit_file(session_id: str):
     return _fit(crs, las_path)
 
 
+@router.get("/{session_id}/locate")
+def locate(session_id: str, lat: float, lon: float):
+    """WGS84 lat/lon -> the file's coordinates (exact, pyproj), for 'Go to lat, lon' in the 2D view.
+    {available, x, y, inside, distance_m (0 inside, else metres outside the file's area)}."""
+    from pyproj import CRS, Transformer
+    from services.las_reader import get_las_path
+    from services.location import file_crs
+    from services.units import get_session_units
+
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise HTTPException(400, "Latitude must be between -90 and 90, longitude between -180 and 180")
+    las_path = get_las_path(session_id)
+    if not las_path.exists():
+        raise HTTPException(404, "File not found")
+    crs = file_crs(las_path)
+    if crs is None:
+        return {"available": False, "reason": "The file has no coordinate system."}
+    x, y = Transformer.from_crs(CRS.from_epsg(4326), crs, always_xy=True).transform(lon, lat)
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return {"available": False, "reason": "That position can't be converted to this file's coordinates."}
+    with laspy.open(str(las_path)) as f:
+        h = f.header
+        x0, y0, x1, y1 = float(h.mins[0]), float(h.mins[1]), float(h.maxs[0]), float(h.maxs[1])
+    dx = max(x0 - x, 0.0, x - x1)
+    dy = max(y0 - y, 0.0, y - y1)
+    try:
+        scale = float(get_session_units(session_id)["scale"])
+    except Exception:
+        scale = 1.0
+    return {"available": True, "x": x, "y": y, "inside": dx == 0 and dy == 0,
+            "distance_m": round(math.hypot(dx, dy) * scale, 1), "metres_per_unit": scale}
+
+
 @router.get("/{session_id}/{patch_id}/lonlat-fit")
 def lonlat_fit(session_id: str, patch_id: str):
     """{available, crs, cx, cy, scale, lon: [6], lat: [6], max_error_m}.
