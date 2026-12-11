@@ -442,13 +442,9 @@ def delete_patches(keys: list[str]) -> dict:
                     continue
             tid = moved_as or f"entry:{key}"
             trash[tid] = {"entry": dict(p), "deleted_at": _now(), "file": fname, "trash_file": moved_as}
-            if p.get("session_id") and p.get("patch_id"):
-                # still loaded in the tool: keep the patch (it can be saved again), drop only the file
-                for k in ("file", "file_sig", "file_missing", "exported_at", "custom_name"):
-                    p.pop(k, None)
-                p["status"] = "in progress"
-            else:
-                del data["patches"][key]
+            # Gone from the list, also if the patch is still loaded in the tool: saving it
+            # again from the 3D view recreates its entry (routers/patches.py::_patch_record).
+            del data["patches"][key]
             done.append({"key": key, "file": fname, "trash_id": tid})
         _save(data)
     return {"deleted": done, "failed": failed, "folder": str(deleted_dir())}
